@@ -1,0 +1,730 @@
+import numpy as np
+import pandas as pd
+# In Jupyter, run `%matplotlib widget` in a cell before running this script.
+# No Qt backend is selected; figures are also saved as PNG files.
+import matplotlib.pyplot as plt
+import time
+from pathlib import Path
+from mumaxplus import Antiferromagnet, Grid, World
+
+# ============================================================
+# GdCo exchange and saturation-magnetization sensitivity study
+# (Supports multiple 2D sweeps in a single run)
+# ============================================================
+
+
+# -------------------- 1. Material parameters -----------------
+
+#######################
+### 1 composition at a time works better for large sims as the solver can get stuck sometimes, this ensures that you don't have to repeat the whole run
+#######################
+
+compositions = [0.3]
+
+
+def material_parameters(x):
+    """Return composition-dependent material parameters."""
+    return {
+        "msat_co": 1.25e6 * (1.0 - x),
+        "msat_gd": 1.80e6 * x,
+
+        "a_co_co": 15.0e-12 * (1.0 - x)**2,
+        "a_gd_gd": 2.0e-12 * x**2,
+
+        # Intersublattice inhomogeneous exchange (A12).
+        "a_co_gd": -9.0e-12 * x * (1.0 - x),
+
+        # Intersublattice homogeneous coupling (A0).
+        "a0_co_gd": -10.0e-12 * x * (1.0 - x),
+
+        "ku1_co": 1.0e5 * (1.0 - x),
+        "ku1_gd": 0.0,
+
+        "axis_co": (1.0, 0.0, 0.0),
+        "axis_gd": (1.0, 0.0, 0.0),
+
+        "alpha_co": 0.02,
+        "alpha_gd": 0.05,
+    }
+
+
+materials = {x: material_parameters(x) for x in compositions}
+
+
+# -------------------- 2. Geometry and solver ------------------
+
+nx, ny, nz = 32, 32, 16
+
+length = 100e-9
+width = 100e-9
+thickness = 70e-9
+
+cellsize = (
+    length / nx,
+    width / ny,
+    thickness / nz,
+)
+
+latcon = 0.35e-9
+pbc_repetitions = (2, 2, 0)
+
+USE_RELAX = False
+minimize_tol = 1e-7
+minimize_nsamples = 20
+
+# Post-completion time limit for a field point.
+MAX_STEP_SECONDS = 60 * 60
+
+
+# -------------------- 3. 2D sweep configurations ------------------
+
+max_field = 5.0  # tesla
+n_half = 641
+
+modification_factors = np.round(np.arange(0.50, 1.00, 0.05), 2).tolist()
+reference_factor = 1.0
+factors_to_run = modification_factors + [reference_factor]
+
+# Define all the 2D sweeps you want to run in this single script execution
+sweep_configurations = [
+    {
+        "x_parameter": "a_co_co",
+        "y_parameter": "a_gd_gd",
+        "name": "a_co_co_vs_a_gd_gd"
+    },
+    {
+        "x_parameter": "msat_co",
+        "y_parameter": "msat_gd",
+        "name": "Msat_co_vs_Msat_gd"
+    },
+    {
+        "x_parameter": "msat_co",
+        "y_parameter": "a_co_co",
+        "name": "Msat_co_vs_a_co_co"
+    },
+    {
+        "x_parameter": "msat_gd",
+        "y_parameter": "a_gd_gd",
+        "name": "Msat_gd_vs_a_gd_gd"
+    },
+    # You can easily add another 2D sweep configuration here:
+    # {
+    #     "x_parameter": "a_co_co",
+    #     "y_parameter": "a_co_gd",
+    #     "name": "co_co_vs_co_gd"
+    # },
+]
+
+valid_sweep_parameters = {"a_co_co", "a_gd_gd", "a_co_gd", "a0_co_gd", "msat_co", "msat_gd"}
+
+##########################################################
+#######  Change composition in output dir to the composition selected above
+##########################################################
+
+output_dir = Path("gdco_2D_parameter_sweep_V2_x_0.3")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+combined_progress_path = output_dir / "all_hysteresis_loops.csv"
+if combined_progress_path.exists():
+    combined_progress_path.unlink()
+
+total_expected_runs_per_sweep = len(compositions) * len(factors_to_run) ** 2
+total_expected_runs = total_expected_runs_per_sweep * len(sweep_configurations)
+
+print("Compositions:", compositions)
+print(f"Total sweep configurations to run: {len(sweep_configurations)}")
+print("Factors on each axis (including baseline):", factors_to_run)
+print(f"Grid per composition per sweep: {len(factors_to_run)} x {len(factors_to_run)}")
+print(f"Field range: +{max_field} T to -{max_field} T and back")
+print(f"Total expected hysteresis loop runs across all sweeps: {total_expected_runs}")
+
+
+# -------------------- 4. Simulation function ------------------
+
+def run_gdco_loop(x, x_factor, y_factor, x_parameter, y_parameter, sweep_name):
+    """Run one loop with both selected exchange parameters modified together."""
+
+    loop_name = (
+        f"{sweep_name}_x{x:.3f}_{x_parameter}_f{x_factor:.2f}_"
+        f"{y_parameter}_f{y_factor:.2f}.csv"
+    )
+    raw_loop_path = output_dir / loop_name
+
+    if raw_loop_path.exists():
+        raw_loop_path.unlink()
+
+    p = materials[x].copy()
+    p[x_parameter] *= x_factor
+    p[y_parameter] *= y_factor
+
+    world = World(
+        cellsize=cellsize,
+        mastergrid=Grid((nx, ny, 0)),
+        pbc_repetitions=pbc_repetitions,
+    )
+
+    magnet = Antiferromagnet(world, Grid((nx, ny, nz)))
+
+    co = magnet.sub1
+    gd = magnet.sub2
+
+    co.msat = p["msat_co"]
+    co.aex = p["a_co_co"]
+    co.alpha = p["alpha_co"]
+    co.ku1 = p["ku1_co"]
+    co.anisU = p["axis_co"]
+
+    gd.msat = p["msat_gd"]
+    gd.aex = p["a_gd_gd"]
+    gd.alpha = p["alpha_gd"]
+    gd.ku1 = p["ku1_gd"]
+    gd.anisU = p["axis_gd"]
+
+    magnet.latcon = latcon
+    magnet.afmex_cell = p["a0_co_gd"]
+    magnet.afmex_nn = p["a_co_gd"]
+
+    co.magnetization = (1, 0, 0)
+    gd.magnetization = (-1, 0, 0)
+
+    fields_down = np.linspace(max_field, -max_field, n_half)
+    fields_up = np.linspace(-max_field, max_field, n_half)
+    field_sweep = np.concatenate((fields_down, fields_up[1:]))
+
+    world.bias_magnetic_field = (float(field_sweep[0]), 0.0, 0.0)
+
+    if USE_RELAX:
+        world.relax()
+    else:
+        world.minimize(tol=minimize_tol, nsamples=minimize_nsamples)
+
+    rows = []
+    mscale = p["msat_co"] + p["msat_gd"]
+
+    for i, bx in enumerate(field_sweep):
+        step_start = time.perf_counter()
+        world.bias_magnetic_field = (float(bx), 0.0, 0.0)
+
+        if i > 0:
+            if USE_RELAX:
+                world.relax()
+            else:
+                world.minimize(tol=minimize_tol, nsamples=minimize_nsamples)
+
+        step_seconds = time.perf_counter() - step_start
+        if step_seconds > MAX_STEP_SECONDS:
+            continue
+
+        mco = np.asarray(co.magnetization.average()).ravel()
+        mgd = np.asarray(gd.magnetization.average()).ravel()
+
+        mco_x = p["msat_co"] * mco[0]
+        mgd_x = p["msat_gd"] * mgd[0]
+        mnet_x = mco_x + mgd_x
+
+        row = {
+            "sweep_name": sweep_name,
+            "x_Gd": x,
+            "x_parameter": x_parameter,
+            "x_factor": x_factor,
+            "y_parameter": y_parameter,
+            "y_factor": y_factor,
+            "is_reference": bool(
+                np.isclose(x_factor, reference_factor)
+                and np.isclose(y_factor, reference_factor)
+            ),
+            "msat_co_used_A_per_m": p["msat_co"],
+            "msat_gd_used_A_per_m": p["msat_gd"],
+            "a_co_co_used_J_per_m": p["a_co_co"],
+            "a_gd_gd_used_J_per_m": p["a_gd_gd"],
+            "a_co_gd_used_J_per_m": p["a_co_gd"],
+            "a0_co_gd_used_J_per_m": p["a0_co_gd"],
+            "B_T": float(bx),
+            "branch": "descending" if i < n_half else "ascending",
+            "step_seconds": float(step_seconds),
+            "mCo_x": float(mco[0]),
+            "mGd_x": float(mgd[0]),
+            "MCo_x_A_per_m": float(mco_x),
+            "MGd_x_A_per_m": float(mgd_x),
+            "Mnet_x_A_per_m": float(mnet_x),
+            "mnet_normalized": float(mnet_x / mscale),
+        }
+
+        rows.append(row)
+
+        pd.DataFrame([row]).to_csv(
+            raw_loop_path,
+            mode="a",
+            header=not raw_loop_path.exists(),
+            index=False,
+        )
+
+        pd.DataFrame([row]).to_csv(
+            combined_progress_path,
+            mode="a",
+            header=not combined_progress_path.exists(),
+            index=False,
+        )
+
+    return pd.DataFrame(rows)
+
+
+# -------------------- 5. Metric extraction -------------------
+
+def zero_crossings(df, branch):
+    """Find interpolated zero crossings of net magnetization."""
+    part = df[df["branch"] == branch]
+
+    b = part["B_T"].to_numpy(dtype=float)
+    m = part["Mnet_x_A_per_m"].to_numpy(dtype=float)
+
+    crossings = []
+
+    for i in range(len(m) - 1):
+        if m[i] == 0:
+            crossings.append(b[i])
+
+        elif m[i] * m[i + 1] < 0:
+            bzero = (
+                b[i]
+                - m[i] * (b[i + 1] - b[i])
+                / (m[i + 1] - m[i])
+            )
+            crossings.append(bzero)
+
+    if len(m) and m[-1] == 0:
+        crossings.append(b[-1])
+
+    return np.asarray(crossings, dtype=float)
+
+
+def interpolate_at_zero_field(df, branch):
+    """Interpolate net magnetization at B=0 for one sweep branch."""
+    part = df[df["branch"] == branch].sort_values(
+        "B_T",
+        ascending=(branch == "ascending"),
+    )
+
+    b = part["B_T"].to_numpy(dtype=float)
+    m = part["Mnet_x_A_per_m"].to_numpy(dtype=float)
+
+    exact = np.flatnonzero(
+        np.isclose(b, 0.0, atol=1e-12)
+    )
+
+    if len(exact):
+        return float(m[exact[0]])
+
+    for i in range(len(b) - 1):
+        if (
+            (b[i] <= 0 <= b[i + 1])
+            or (b[i] >= 0 >= b[i + 1])
+        ):
+            if np.isclose(b[i + 1], b[i]):
+                continue
+
+            return float(
+                m[i]
+                + (0.0 - b[i])
+                * (m[i + 1] - m[i])
+                / (b[i + 1] - b[i])
+            )
+
+    return np.nan
+
+
+def extract_metrics(df):
+    """Extract hysteresis metrics."""
+    if df.empty:
+        return {
+            "Mr_A_per_m": np.nan,
+            "Mr_desc_signed_A_per_m": np.nan,
+            "Mr_asc_signed_A_per_m": np.nan,
+            "Hc_T": np.nan,
+            "Bc_desc_T": np.nan,
+            "Bc_asc_T": np.nan,
+            "Mmax_signed_A_per_m": np.nan,
+            "Mmax_abs_A_per_m": np.nan,
+            "Mmax_co_abs_A_per_m": np.nan,
+            "Mmax_gd_abs_A_per_m": np.nan,
+        }
+
+    bdesc = zero_crossings(df, "descending")
+    basc = zero_crossings(df, "ascending")
+
+    bc_desc = (
+        float(bdesc[np.argmin(np.abs(bdesc))])
+        if len(bdesc)
+        else np.nan
+    )
+
+    bc_asc = (
+        float(basc[np.argmin(np.abs(basc))])
+        if len(basc)
+        else np.nan
+    )
+
+    hc = (
+        abs(bc_desc - bc_asc) / 2.0
+        if np.isfinite(bc_desc) and np.isfinite(bc_asc)
+        else np.nan
+    )
+
+    mr_desc_signed = interpolate_at_zero_field(df, "descending")
+    mr_asc_signed = interpolate_at_zero_field(df, "ascending")
+
+    mr_values = np.asarray([mr_desc_signed, mr_asc_signed], dtype=float)
+    mr = (
+        float(np.nanmean(np.abs(mr_values)))
+        if np.isfinite(mr_values).any()
+        else np.nan
+    )
+
+    mnet = df["Mnet_x_A_per_m"].to_numpy(dtype=float)
+    mco = df["MCo_x_A_per_m"].to_numpy(dtype=float)
+    mgd = df["MGd_x_A_per_m"].to_numpy(dtype=float)
+
+    return {
+        "Mr_A_per_m": float(mr),
+        "Mr_desc_signed_A_per_m": float(mr_desc_signed),
+        "Mr_asc_signed_A_per_m": float(mr_asc_signed),
+        "Hc_T": float(hc),
+        "Bc_desc_T": float(bc_desc),
+        "Bc_asc_T": float(bc_asc),
+        "Mmax_signed_A_per_m": float(np.max(mnet)),
+        "Mmax_abs_A_per_m": float(np.max(np.abs(mnet))),
+        "Mmax_co_abs_A_per_m": float(np.max(np.abs(mco))),
+        "Mmax_gd_abs_A_per_m": float(np.max(np.abs(mgd))),
+    }
+
+
+def relative_change_percent(value, reference):
+    if not np.isfinite(value) or not np.isfinite(reference):
+        return np.nan
+    if abs(reference) < 1e-15:
+        return np.nan
+    return 100.0 * (value - reference) / abs(reference)
+
+
+# -------------------- 6. Run the complete sweeps ----------------
+
+all_loop_dfs = []
+metric_rows = []
+change_rows = []
+completed_loops = 0
+
+def print_progress_bar(completed, total, bar_length=30):
+    percent = float(completed) / total
+    filled = int(round(percent * bar_length))
+    bar = "=" * filled + " " * (bar_length - filled)
+    print(
+        f"\rProgress: [{bar}] {completed}/{total} total loops "
+        f"({percent * 100:.1f}%)",
+        end="",
+        flush=True,
+    )
+
+# Iterate through each defined 2D sweep configuration
+for sweep in sweep_configurations:
+    x_parameter = sweep["x_parameter"]
+    y_parameter = sweep["y_parameter"]
+    sweep_name = sweep["name"]
+
+    print("\n" + "=" * 72)
+    print(f"STARTING SWEEP: {sweep_name} ({x_parameter} vs {y_parameter})")
+    print("=" * 72)
+
+    for x in compositions:
+        metrics_by_pair = {}
+
+        print("\n" + "#" * 72)
+        print(f"SWEEP '{sweep_name}' | COMPOSITION x={x:.3f}")
+        print("#" * 72)
+
+        for x_factor in factors_to_run:
+            for y_factor in factors_to_run:
+                completed_loops += 1
+                print(
+                    f"\n[{completed_loops}/{total_expected_runs}] "
+                    f"Sweep: {sweep_name}, x={x:.3f}, {x_parameter}={x_factor:.2f}, "
+                    f"{y_parameter}={y_factor:.2f}"
+                )
+
+                loop_df = run_gdco_loop(x, x_factor, y_factor, x_parameter, y_parameter, sweep_name)
+                metrics = extract_metrics(loop_df)
+                pair = (x_factor, y_factor)
+                metrics_by_pair[pair] = metrics
+                all_loop_dfs.append(loop_df)
+
+                used_p = materials[x].copy()
+                used_p[x_parameter] *= x_factor
+                used_p[y_parameter] *= y_factor
+
+                metric_rows.append({
+                    "sweep_name": sweep_name,
+                    "x_Gd": x,
+                    "x_parameter": x_parameter,
+                    "x_factor": x_factor,
+                    "y_parameter": y_parameter,
+                    "y_factor": y_factor,
+                    "is_reference": bool(
+                        np.isclose(x_factor, reference_factor)
+                        and np.isclose(y_factor, reference_factor)
+                    ),
+                    "msat_co_used_A_per_m": used_p["msat_co"],
+                    "msat_gd_used_A_per_m": used_p["msat_gd"],
+                    "a_co_co_used_J_per_m": used_p["a_co_co"],
+                    "a_gd_gd_used_J_per_m": used_p["a_gd_gd"],
+                    "a_co_gd_used_J_per_m": used_p["a_co_gd"],
+                    "a0_co_gd_used_J_per_m": used_p["a0_co_gd"],
+                    **metrics,
+                })
+
+                print_progress_bar(completed_loops, total_expected_runs)
+
+        reference = metrics_by_pair[(reference_factor, reference_factor)]
+
+        metrics_to_compare = [
+            ("Mr_A_per_m", "Mr"),
+            ("Hc_T", "Hc"),
+            ("Mmax_abs_A_per_m", "Mmax_abs"),
+            ("Mmax_co_abs_A_per_m", "Mmax_co_abs"),
+            ("Mmax_gd_abs_A_per_m", "Mmax_gd_abs"),
+        ]
+
+        for (x_factor, y_factor), current in metrics_by_pair.items():
+            if (
+                np.isclose(x_factor, reference_factor)
+                and np.isclose(y_factor, reference_factor)
+            ):
+                continue
+
+            used_p = materials[x].copy()
+            used_p[x_parameter] *= x_factor
+            used_p[y_parameter] *= y_factor
+
+            row = {
+                "sweep_name": sweep_name,
+                "x_Gd": x,
+                "x_parameter": x_parameter,
+                "x_factor": x_factor,
+                "y_parameter": y_parameter,
+                "y_factor": y_factor,
+                "reference_x_factor": reference_factor,
+                "reference_y_factor": reference_factor,
+                "msat_co_used_A_per_m": used_p["msat_co"],
+                "msat_gd_used_A_per_m": used_p["msat_gd"],
+                "a_co_co_used_J_per_m": used_p["a_co_co"],
+                "a_gd_gd_used_J_per_m": used_p["a_gd_gd"],
+                "a_co_gd_used_J_per_m": used_p["a_co_gd"],
+                "a0_co_gd_used_J_per_m": used_p["a0_co_gd"],
+            }
+
+            for metric, short in metrics_to_compare:
+                value = current[metric]
+                baseline = reference[metric]
+                row[f"{short}_reference"] = baseline
+                row[f"{short}_modified"] = value
+                row[f"delta_{short}"] = (
+                    value - baseline
+                    if np.isfinite(value) and np.isfinite(baseline)
+                    else np.nan
+                )
+                row[f"relative_{short}_percent"] = relative_change_percent(
+                    value, baseline
+                )
+
+            change_rows.append(row)
+
+print()  # finish progress-bar line
+
+
+# -------------------- 7. Save combined data -------------------
+
+all_loops = (
+    pd.concat(all_loop_dfs, ignore_index=True)
+    if all_loop_dfs else pd.DataFrame()
+)
+all_loops.to_csv(output_dir / "all_hysteresis_loops.csv", index=False)
+
+metric_summary = pd.DataFrame(metric_rows)
+changes = pd.DataFrame(change_rows)
+metric_summary.to_csv(output_dir / "metric_summary_all_runs.csv", index=False)
+changes.to_csv(output_dir / "metric_changes_vs_reference.csv", index=False)
+
+
+# -------------------- 8. Plot hysteresis overlays --------------
+
+for sweep in sweep_configurations:
+    sweep_name = sweep["name"]
+    x_param = sweep["x_parameter"]
+    y_param = sweep["y_parameter"]
+
+    sweep_loops = all_loops[all_loops["sweep_name"] == sweep_name]
+
+    for x in compositions:
+        subset = sweep_loops[sweep_loops["x_Gd"] == x]
+        if subset.empty:
+            continue
+
+        fig, ax = plt.subplots(figsize=(9, 6))
+
+        for x_factor in factors_to_run:
+            for y_factor in factors_to_run:
+                loop = subset[
+                    np.isclose(subset["x_factor"], x_factor)
+                    & np.isclose(subset["y_factor"], y_factor)
+                ]
+                if loop.empty:
+                    continue
+
+                is_ref = (
+                    np.isclose(x_factor, reference_factor)
+                    and np.isclose(y_factor, reference_factor)
+                )
+                ax.plot(
+                    loop["B_T"],
+                    loop["Mnet_x_A_per_m"],
+                    color="black" if is_ref else None,
+                    linewidth=3.0 if is_ref else 0.9,
+                    alpha=1.0 if is_ref else 0.55,
+                    label=(
+                        "Reference (1.00, 1.00)"
+                        if is_ref else
+                        f"({x_factor:.2f}, {y_factor:.2f})"
+                    ),
+                )
+
+        ax.set_title(f"Hysteresis overlay [{sweep_name}]: x={x:.3f}")
+        ax.set_xlabel("Applied field $B_x$ (T)")
+        ax.set_ylabel(r"Total net magnetization $M_{\mathrm{net},x}$ (A/m)")
+        ax.set_xlim(-max_field, max_field)
+        ax.axhline(0, color="gray", linewidth=0.7)
+        ax.axvline(0, color="gray", linewidth=0.7)
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=6, ncol=4)
+        fig.tight_layout()
+        fig.savefig(output_dir / f"hysteresis_overlay_{sweep_name}_x{x:.3f}.png", dpi=300)
+        plt.close(fig)
+
+
+# -------------------- 9. 2D metric heatmaps --------------------
+
+actual_metrics_for_plot = [
+    ("Hc_T", "Coercivity", r"Coercivity $H_c$ (T)", "Hc"),
+    ("Mr_A_per_m", "Remanence", r"Remanence $M_r$ (A/m)", "Mr"),
+    ("Mmax_abs_A_per_m", "Maximum absolute net magnetization",
+     r"Maximum $|M_{\mathrm{net},x}|$ (A/m)", "Mmax_net_abs"),
+    ("Mmax_co_abs_A_per_m", "Maximum absolute Co magnetization",
+     r"Maximum $|M_{\mathrm{Co},x}|$ (A/m)", "Mmax_co_abs"),
+    ("Mmax_gd_abs_A_per_m", "Maximum absolute Gd magnetization",
+     r"Maximum $|M_{\mathrm{Gd},x}|$ (A/m)", "Mmax_gd_abs"),
+]
+
+relative_metrics_for_plot = [
+    ("Mr", "Relative change in remanence", r"Change in $M_r$ (%)"),
+    ("Hc", "Relative change in coercivity", r"Change in $H_c$ (%)"),
+    ("Mmax_abs", "Relative change in maximum net magnetization",
+     r"Change in maximum $|M_{\mathrm{net},x}|$ (%)"),
+    ("Mmax_co_abs", "Relative change in maximum Co magnetization",
+     r"Change in maximum $|M_{\mathrm{Co},x}|$ (%)"),
+    ("Mmax_gd_abs", "Relative change in maximum Gd magnetization",
+     r"Change in maximum $|M_{\mathrm{Gd},x}|$ (%)"),
+]
+
+def plot_2d_heatmap(data, value_column, title, colorbar_label, filename, x_label_name, y_label_name):
+    """Plot a factor-pair grid; x factor is horizontal and y factor vertical."""
+    pivot = data.pivot(
+        index="y_factor", columns="x_factor", values=value_column
+    ).reindex(index=factors_to_run, columns=factors_to_run)
+
+    fig, ax = plt.subplots(figsize=(7.5, 6))
+    image = ax.imshow(
+        pivot.to_numpy(dtype=float),
+        origin="lower",
+        aspect="auto",
+        interpolation="nearest",
+    )
+    ax.set_xticks(range(len(factors_to_run)))
+    ax.set_yticks(range(len(factors_to_run)))
+    ax.set_xticklabels([f"{v:.2f}" for v in factors_to_run])
+    ax.set_yticklabels([f"{v:.2f}" for v in factors_to_run])
+    ax.set_xlabel(f"{x_label_name} modification factor")
+    ax.set_ylabel(f"{y_label_name} modification factor")
+    ax.set_title(title)
+    colorbar = fig.colorbar(image, ax=ax)
+    colorbar.set_label(colorbar_label)
+
+    values = pivot.to_numpy(dtype=float)
+    finite = values[np.isfinite(values)]
+    threshold = np.nanmean(finite) if finite.size else 0.0
+    for iy in range(values.shape[0]):
+        for ix in range(values.shape[1]):
+            value = values[iy, ix]
+            if np.isfinite(value):
+                ax.text(
+                    ix, iy, f"{value:.3g}",
+                    ha="center", va="center",
+                    fontsize=7,
+                    color="white" if value < threshold else "black",
+                )
+
+    fig.tight_layout()
+    fig.savefig(output_dir / filename, dpi=300)
+    plt.close(fig)
+
+
+for sweep in sweep_configurations:
+    sweep_name = sweep["name"]
+    x_param = sweep["x_parameter"]
+    y_param = sweep["y_parameter"]
+
+    sweep_metrics = metric_summary[metric_summary["sweep_name"] == sweep_name]
+    sweep_changes = changes[changes["sweep_name"] == sweep_name]
+
+    for x in compositions:
+        composition_metrics = sweep_metrics[
+            np.isclose(sweep_metrics["x_Gd"], x)
+        ]
+        composition_changes = sweep_changes[
+            np.isclose(sweep_changes["x_Gd"], x)
+        ]
+
+        if composition_metrics.empty:
+            continue
+
+        for metric, title, ylabel, filename_metric in actual_metrics_for_plot:
+            plot_2d_heatmap(
+                composition_metrics,
+                metric,
+                f"{title} [{sweep_name}]: x={x:.3f}",
+                ylabel,
+                f"heatmap_actual_{filename_metric}_{sweep_name}_x{x:.3f}.png",
+                x_param,
+                y_param,
+            )
+
+        for metric, title, ylabel in relative_metrics_for_plot:
+            plot_2d_heatmap(
+                composition_changes,
+                f"relative_{metric}_percent",
+                f"{title} vs (1.00, 1.00) [{sweep_name}]: x={x:.3f}",
+                ylabel,
+                f"heatmap_relative_{metric}_{sweep_name}_x{x:.3f}.png",
+                x_param,
+                y_param,
+            )
+
+
+# -------------------- 10. Diagnostics and completion ------------
+
+print("\nMetric summary:")
+print(metric_summary.to_string(index=False))
+
+print("\nChange summary:")
+print(changes.to_string(index=False))
+
+print(
+    f"\nFinished! All {total_expected_runs} loops completed across {len(sweep_configurations)} sweeps. "
+    f"Results and plots saved in: {output_dir.resolve()}"
+)

@@ -1,0 +1,113 @@
+================================================================================
+GdCo Ferrimagnetic Hysteresis Parameter Sweep Scripts (mumaxplus)
+================================================================================
+
+OVERVIEW
+--------
+This repository contains Python scripts designed to perform micromagnetic 
+parameter sensitivity studies on Gadolinium-Cobalt (GdCo) ferrimagnetic alloys 
+using the `mumaxplus` GPU-accelerated micromagnetic simulation framework. 
+
+The scripts simulate full magnetic hysteresis loops across varying Gd 
+compositions (x) and systematically scale exchange stiffness and saturation 
+magnetization parameters to evaluate their effects on coercivity (Hc), 
+remanence (Mr), and maximum sublattice/net magnetizations.
+
+--------------------------------------------------------------------------------
+FILES IN THIS REPOSITORY
+--------------------------------------------------------------------------------
+1. 1D sweep python file.txt (rename to .py to run)
+   - Performs a 1-Dimensional (1D) parameter sensitivity sweep.
+   - Varies one material parameter at a time (e.g., a_co_co, a_gd_gd, a_co_gd, 
+     msat_co, msat_gd) by a set of scaling factors relative to a baseline (1.0).
+   - Generates line plots comparing hysteresis loops, absolute magnetic 
+     metrics, and percentage changes relative to the baseline.
+
+2. 2D sweep python file V2.txt (rename to .py to run)
+   - Performs 2-Dimensional (2D) parameter sensitivity sweeps.
+   - Varies two material parameters simultaneously across a 2D grid of scaling 
+     factors (e.g., a_co_co vs. a_gd_gd, msat_co vs. msat_gd).
+   - Supports running multiple 2D sweep pairs in a single execution.
+   - Generates hysteresis overlay plots and 2D color-mapped heatmaps showing 
+     both absolute metrics and relative percentage changes vs. the (1.0, 1.0) 
+     baseline.
+
+--------------------------------------------------------------------------------
+PREREQUISITES & INSTALLATION
+--------------------------------------------------------------------------------
+To run these scripts, you need a working Python environment with CUDA/GPU 
+support compatible with `mumaxplus`.
+
+Required Python packages:
+- mumaxplus
+- numpy
+- pandas
+- matplotlib
+
+Example installation (assuming mumaxplus is already built/installed):
+    pip install numpy pandas matplotlib
+
+--------------------------------------------------------------------------------
+HOW TO USE
+--------------------------------------------------------------------------------
+1. Rename the files from `.txt` to `.py` (e.g., `1D_sweep.py` and `2D_sweep.py`).
+
+2. Open the script you wish to run and adjust the configuration sections at the 
+   top of the file if needed:
+   - Section 1 (Material parameters): Set the `compositions` list (e.g., `[0.1]` 
+     or `[0.3]`). Note: For large 2D sweeps, running one composition at a time 
+     is recommended to prevent long runtimes or solver stalls.
+   - Section 2 (Geometry and solver): Adjust grid dimensions (`nx, ny, nz`), 
+     physical dimensions (`length, width, thickness`), periodic boundary 
+     conditions (`pbc_repetitions`), and solver tolerances (`minimize_tol`).
+   - Section 3 (Sweep configuration): 
+     * Set `max_field` (in Tesla) and `n_half` (field resolution).
+     * Adjust `modification_factors` (the multipliers applied to baseline 
+       parameters).
+     * Select which parameters or parameter pairs (`sweep_parameters` or 
+       `sweep_configurations`) to test.
+     * Update `output_dir` to name your results folder appropriately.
+
+3. Run the script from your terminal or Jupyter environment:
+    python 1D_sweep.py
+    python 2D_sweep.py
+
+   (Note: If running inside a Jupyter Notebook, run `%matplotlib widget` in a 
+   cell beforehand if interactive plotting is desired; figures are automatically 
+   saved as PNGs regardless.)
+
+--------------------------------------------------------------------------------
+OUTPUTS GENERATED
+--------------------------------------------------------------------------------
+Each script creates a dedicated output folder (defined by `output_dir`) 
+containing:
+
+1. Raw Loop Data (CSV):
+   - Individual CSV files for every simulated hysteresis loop 
+     (e.g., `loop_x0.1_acoco_factor_0.50.csv`).
+   - `all_hysteresis_loops.csv`: A master CSV combining field-by-field data 
+     for all runs (updated incrementally during execution to prevent data loss).
+
+2. Extracted Metrics (CSV):
+   - `metric_summary_all_runs.csv`: Calculated coercivity (Hc), remanence (Mr), 
+     and peak magnetizations (Mmax) for every parameter combination.
+   - `metric_changes_vs_reference.csv`: Absolute deltas and relative percentage 
+     changes compared to the unscaled baseline (factor = 1.0).
+
+3. Visualizations (PNG, 300 DPI):
+   - Hysteresis loop overlays comparing all modified runs against the black 
+     baseline curve.
+   - Metric trend line plots (1D script) or 2D parameter grid heatmaps (2D 
+     script) for both absolute values and relative % changes.
+
+--------------------------------------------------------------------------------
+NOTES ON SIMULATION PHYSICS & SOLVER
+--------------------------------------------------------------------------------
+- The material model initializes two antiparallel sublattices (Co and Gd) 
+  along the x-axis with uniaxial anisotropy along (1, 0, 0).
+- Energy minimization (`world.minimize`) is used by default for fast 
+  quasi-static hysteresis loops, though time-stepping relaxation 
+  (`world.relax`) can be toggled via `USE_RELAX = True`.
+- A `MAX_STEP_SECONDS` timeout (default: 1 hour) is included per field step to 
+  skip stalled convergence points without crashing the entire sweep.
+================================================================================
